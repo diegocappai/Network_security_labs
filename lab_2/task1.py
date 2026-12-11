@@ -1,7 +1,7 @@
 from scapy.all import rdpcap, TCP, IP, Raw
 import re
 
-print("[*] Lettura del file capture-7.pcap in corso... (potrebbe richiedere un minuto)")
+print("[*] Lettura del file capture-7.pcap in corso...")
 try:
     packets = rdpcap('capture-7.pcap')
 except FileNotFoundError:
