@@ -1,120 +1,150 @@
+import http.cookies
 import http.server
-import ssl
 import json
-import uuid
-from urllib.parse import urlparse
-from http import cookies
+import secrets
+import ssl
+import threading
 
 HOST = "0.0.0.0"
-PORT = 8443
+TLS_PORT = 8443
+MTLS_PORT = 8444
 
-# Dizionario per memorizzare le sessioni: { "id_sessione": "nome_utente" }
-sessions = {}
+CERT_FILE = "cert.pem"
+KEY_FILE = "key.pem"
+CA_FILE = "ca.crt"
+
+# Sessioni attive in memoria: token -> username
+sessions: dict[str, str] = {}
+sessions_lock = threading.Lock()
 
 
-class SecureAPIHandler(http.server.BaseHTTPRequestHandler):
+class TLSHandler(http.server.BaseHTTPRequestHandler):
+    """Server HTTPS su porta 8443: root e autenticazione via cookie di sessione."""
 
-    # Metodo di supporto per leggere il cookie di sessione
-    def get_session_id(self):
-        if 'Cookie' in self.headers:
-            # Analizza l'header Cookie
-            c = cookies.SimpleCookie(self.headers.get('Cookie'))
-            if 'session_id' in c:
-                return c['session_id'].value
-        return None
+    def _send_json(self, status: int, payload: dict, extra_headers: list[tuple[str, str]] | None = None) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
 
-    def do_GET(self):
-        path = urlparse(self.path).path
-
-        # --- Regola 1: GET / -> 200 ---[cite: 21]
-        if path == '/':
+    def do_GET(self) -> None:
+        if self.path == "/":
             self.send_response(200)
             self.end_headers()
+            self.wfile.write(b"OK")
+            return
 
-        # --- Regola 3: GET /me ---[cite: 21]
-        elif path == '/me':
-            session_id = self.get_session_id()
+        if self.path == "/me":
+            raw_cookie = self.headers.get("Cookie", "")
+            cookie = http.cookies.SimpleCookie()
+            cookie.load(raw_cookie)
 
-            # Verifica se il cookie c'è ed è valido nel nostro dizionario
-            if session_id and session_id in sessions:
-                user = sessions[session_id]
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
+            token = cookie["session"].value if "session" in cookie else None
+            with sessions_lock:
+                user = sessions.get(token) if token else None
+
+            if not user:
+                self.send_response(401)
                 self.end_headers()
-                self.wfile.write(
-                    json.dumps({"user": user}).encode('utf-8'))  # Risponde 200 e {"user": "<name>"}[cite: 21]
-            else:
-                self.send_response(401)  # without a valid cookie -> 401[cite: 21]
-                self.end_headers()
-        else:
+                return
+
+            self._send_json(200, {"user": user})
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        if self.path != "/login":
             self.send_response(404)
             self.end_headers()
+            return
 
-    def do_POST(self):
-        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.send_response(400)
+            self.end_headers()
+            return
 
-        # --- Regola 2: POST /login ---[cite: 21]
-        if path == '/login':
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length)
+        user = data.get("user") if isinstance(data, dict) else None
+        password = data.get("password") if isinstance(data, dict) else None
 
-            try:
-                data = json.loads(body.decode('utf-8'))
-                user = data.get('user')
-                password = data.get('password')
+        if not isinstance(user, str) or password != "netsec":
+            # Password errata: 401 senza impostare alcun cookie
+            self.send_response(401)
+            self.end_headers()
+            return
 
-                # Se la password è corretta[cite: 21]
-                if password == "netsec":
-                    # Crea un ID di sessione univoco e salva l'utente
-                    session_id = str(uuid.uuid4())
-                    sessions[session_id] = user
+        token = secrets.token_hex(24)
+        with sessions_lock:
+            sessions[token] = user
 
-                    # Crea il cookie con gli attributi richiesti[cite: 21]
-                    c = cookies.SimpleCookie()
-                    c['session_id'] = session_id
-                    c['session_id']['Secure'] = True  # Richiesto dall'esercizio[cite: 21]
-                    c['session_id']['HttpOnly'] = True  # Richiesto dall'esercizio[cite: 21]
-                    c['session_id']['Path'] = '/'
+        set_cookie = f"session={token}; HttpOnly; Secure; Path=/"
+        self._send_json(200, {"status": "logged_in"}, extra_headers=[("Set-Cookie", set_cookie)])
 
-                    self.send_response(200)
-                    # Aggiunge l'header Set-Cookie alla risposta HTTP
-                    self.send_header('Set-Cookie', c['session_id'].OutputString())
-                    self.end_headers()
 
-                else:
-                    # wrong password -> 401, without setting any cookie[cite: 21]
-                    self.send_response(401)
-                    self.end_headers()
+class MTLSHandler(http.server.BaseHTTPRequestHandler):
+    """Server mTLS su porta 8444: estrae il Common Name dal certificato del client."""
 
-            except json.JSONDecodeError:
-                self.send_response(400)
-                self.end_headers()
-        else:
+    def do_GET(self) -> None:
+        if self.path != "/whoami":
             self.send_response(404)
             self.end_headers()
+            return
+
+        # Il certificato è già stato verificato durante l'handshake TLS
+        peer_cert = self.connection.getpeercert()
+        cn = ""
+        for rdn in peer_cert.get("subject", ()):
+            for key, value in rdn:
+                if key == "commonName":
+                    cn = value
+                    break
+
+        body = cn.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
-def run_https_server():
-    server_address = (HOST, PORT)
-    httpd = http.server.HTTPServer(server_address, SecureAPIHandler)
+def run_tls_server() -> None:
+    httpd = http.server.ThreadingHTTPServer((HOST, TLS_PORT), TLSHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    print(f"[*] Server HTTPS (TLS) in ascolto su {HOST}:{TLS_PORT}")
+    httpd.serve_forever()
 
-    # --- Configurazione TLS ---
-    # Creiamo il contesto crittografico per il server
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    # Carichiamo il certificato e la chiave privata che abbiamo generato
-    context.load_cert_chain(certfile="cert.pem", keyfile="key.pem")
 
-    # "Avvolgiamo" il socket HTTP normale dentro il contesto crittografato
-    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+def run_mtls_server() -> None:
+    httpd = http.server.ThreadingHTTPServer((HOST, MTLS_PORT), MTLSHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
+    # Richiede un certificato client firmato dalla CA del corso
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(cafile=CA_FILE)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    print(f"[*] Server HTTPS (mTLS) in ascolto su {HOST}:{MTLS_PORT}")
+    httpd.serve_forever()
 
-    print(f"[*] Server HTTPS in ascolto sulla porta {PORT}...")
+
+if __name__ == "__main__":
+    t_tls = threading.Thread(target=run_tls_server, daemon=True)
+    t_mtls = threading.Thread(target=run_mtls_server, daemon=True)
+    t_tls.start()
+    t_mtls.start()
+
     try:
-        httpd.serve_forever()
+        t_tls.join()
+        t_mtls.join()
     except KeyboardInterrupt:
-        pass
-    httpd.server_close()
-    print("[*] Server fermato.")
-
-
-if __name__ == '__main__':
-    run_https_server()
+        print("\n[*] Server HTTPS/mTLS terminati.")
