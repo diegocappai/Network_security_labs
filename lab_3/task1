@@ -1,1 +1,73 @@
-task1
+================================================================================
+LAB 3 - TASK 1
+WPA2-PSK - CRACK THE OFFICE WI-FI
+Clean CMD Commands Log (Hashcat) and Wireshark Procedure
+================================================================================
+
+--------------------------------------------------------------------------------
+1. HANDSHAKE FILTERING FOR SSID "Acme-WiFi" (HEX: 41636d652d57694669)
+--------------------------------------------------------------------------------
+C:\hashcat>findstr /i "41636d652d57694669" wifi.hc22000 > acme.hc22000
+
+C:\hashcat>type acme.hc22000
+WPA*02*9f1607422501011802629dada79428f8*001a1ec17650*8c8590524dce*41636d652d57694669*4ccee0b45ab93be015ffebce5c4e9d8359f9906d17b549c9acb1168ddcac6598*0203007502010a00000000000000000001a11e16aa88bbbfaca36fd4d4f186ce783a421b0c2507f2bd46daee8d0169df7c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001630140100000fac040100000fac040100000fac020000*80
+WPA*02*3177a9c91a9e8f2fb157eaa8423045ff*001a1ec17650*8c85909ce00c*41636d652d57694669*dd7014abcd78e781f9d98e76cfe0ecefcdee5c1b90dfe4ed1ffd2a83c3c86b80*0203007502010a00000000000000000001e9b7d04ebd62934c02715246ab46cc4aebca020be0b451b44f2099686c5dc6f7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001630140100000fac040100000fac040100000fac020000*82
+WPA*02*f71a440b5af83c4c6aa133f7bae43176*001a1ec17650*f018981c8892*41636d652d57694669*1d92372bf796e76fbecb93b54ad061abc71bd644a554d45ace298488ebed622c*0203007502010a000000000000000000017e1b33af72424bc14c7387fcc745fffed9435f64402254df80c9e224fa28455000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001630140100000fac040100000fac040100000fac020000*82
+
+
+--------------------------------------------------------------------------------
+2. OFFLINE MASK ATTACK WITH HASHCAT (-m 22000 -a 3)
+--------------------------------------------------------------------------------
+C:\hashcat>hashcat.exe -m 22000 -a 3 acme.hc22000 Acme?d?d?d?d?d?d --hwmon-disable -w 2
+hashcat (v6.2.6) starting
+
+Hashes: 3 digests; 3 unique digests, 1 unique salts
+
+9f1607422501011802629dada79428f8:001a1ec17650:8c8590524dce:Acme-WiFi:Acme619650
+f71a440b5af83c4c6aa133f7bae43176:001a1ec17650:f018981c8892:Acme-WiFi:Acme676196
+3177a9c91a9e8f2fb157eaa8423045ff:001a1ec17650:8c85909ce00c:Acme-WiFi:Acme676196
+
+Session..........: hashcat
+Status...........: Cracked
+Hash.Mode........: 22000 (WPA-PBKDF2-PMKID+EAPOL)
+Hash.Target......: acme.hc22000
+Time.Started.....: Fri Nov 20 10:23:46 2026 (22 secs)
+Guess.Mask.......: Acme?d?d?d?d?d?d [10]
+Speed.#1.........:    33715 H/s (8.78ms) @ Accel:32 Loops:64 Thr:64 Vec:1
+Recovered........: 3/3 (100.00%) Digests (total), 3/3 (100.00%) Digests (new)
+Progress.........: 737280/1000000 (73.73%)
+
+
+--------------------------------------------------------------------------------
+3. DISPLAYING RECOVERED PASSPHRASES
+--------------------------------------------------------------------------------
+C:\hashcat>hashcat.exe -m 22000 acme.hc22000 --show
+9f1607422501011802629dada79428f8:001a1ec17650:8c8590524dce:Acme-WiFi:Acme619650
+3177a9c91a9e8f2fb157eaa8423045ff:001a1ec17650:8c85909ce00c:Acme-WiFi:Acme676196
+f71a440b5af83c4c6aa133f7bae43176:001a1ec17650:f018981c8892:Acme-WiFi:Acme676196
+
+Note:
+- Acme619650 (flag *80): incomplete handshake / failed authentication attempt.
+- Acme676196 (flag *82): confirmed handshake on 2 clients -> valid passphrase.
+
+
+--------------------------------------------------------------------------------
+4. TRAFFIC DECRYPTION AND FLAG EXTRACTION IN WIRESHARK
+--------------------------------------------------------------------------------
+Decryption key configuration (GUI):
+1. Open the capture file (.pcap / .pcapng) in Wireshark.
+2. Go to: Edit -> Preferences -> Protocols -> IEEE 802.11
+3. Check: Enable decryption
+4. Click on: Decryption keys -> Edit... -> "+"
+5. Set:
+   - Key type: wpa-pwd
+   - Key:      Acme676196:Acme-WiFi
+6. Confirm with OK.
+
+Display filters used:
+- eapol
+- wlan.fc.protected == 1
+- http.request
+
+Flag extraction:
+- Right-click on the HTTP request sent to the intranet -> Follow -> HTTP Stream
