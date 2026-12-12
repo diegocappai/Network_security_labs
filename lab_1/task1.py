@@ -1,10 +1,14 @@
+# Line-based TCP server for Task 1 (port 9001)
+# Supports PING, ECHO, and a shared in-memory SET/GET key-value store.
+
 import socket
 import threading
 
 HOST = "0.0.0.0"
 PORT = 9001
 
-# shared across all client threads
+# In-memory store shared across all connected clients.
+# Using a lock so concurrent SET/GET requests from different threads don't clash.
 kv_store: dict[str, str] = {}
 store_lock = threading.Lock()
 
@@ -14,11 +18,12 @@ def process_command(line: str) -> str:
         return "PONG"
 
     if line.startswith("ECHO "):
-        # keep everything after "ECHO ", including spaces
+        # Slice right after "ECHO " so we preserve any extra spaces in the text
         return line[5:]
 
     if line.startswith("SET "):
-        # split at most twice so spaces inside the value stay intact
+        # Limit split to 2 so values containing spaces aren't cut off.
+        # Format must be "SET <key> <value>" with both key and value non-empty.
         parts = line.split(" ", 2)
         if len(parts) < 3 or not parts[1] or not parts[2]:
             return "ERR"
@@ -28,12 +33,14 @@ def process_command(line: str) -> str:
         return "OK"
 
     if line.startswith("GET "):
+        # Keys can't contain spaces, so a valid GET must have exactly two tokens
         parts = line.split(" ")
         if len(parts) != 2 or not parts[1]:
             return "ERR"
         with store_lock:
             return kv_store.get(parts[1], "NOT_FOUND")
 
+    # Anything else is either malformed or an unknown command
     return "ERR"
 
 
@@ -43,13 +50,17 @@ def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
         while True:
             chunk = conn.recv(4096)
             if not chunk:
+                # Client closed the connection cleanly
                 break
             buffer += chunk
 
-            # a single recv() can hold partial or multiple commands
+            # TCP is a byte stream, not message-based: one recv() might contain
+            # half a command or several commands packed together.
+            # Keep extracting full lines until no '\n' is left in the buffer.
             while b"\n" in buffer:
                 raw_line, buffer = buffer.split(b"\n", 1)
-                # only strip \r so we don't accidentally drop trailing spaces in values/echo
+                # Strip only '\r' (for CRLF clients) without touching trailing spaces,
+                # which might be intentional in ECHO or SET values.
                 line = raw_line.rstrip(b"\r").decode("ascii", errors="replace")
                 response = process_command(line)
                 conn.sendall((response + "\n").encode("ascii"))
@@ -59,6 +70,7 @@ def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
 
 def main() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        # Avoid "Address already in use" when restarting the server quickly
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((HOST, PORT))
         server.listen()
@@ -67,6 +79,7 @@ def main() -> None:
         try:
             while True:
                 conn, addr = server.accept()
+                # Handle each client in its own daemon thread so connections don't block each other
                 t = threading.Thread(target=handle_client, args=(conn, addr), daemon=True)
                 t.start()
         except KeyboardInterrupt:
