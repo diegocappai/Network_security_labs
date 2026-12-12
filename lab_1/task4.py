@@ -1,3 +1,6 @@
+# Hybrid HTTPS (TCP) + HTTP/3 QUIC (UDP) server for Task 4 (port 4433)
+# Serves HTTP/1.1 over TCP to advertise Alt-Svc, and HTTP/3 over UDP via aioquic.
+
 import asyncio
 import hashlib
 import http.server
@@ -15,13 +18,13 @@ HOST = "0.0.0.0"
 PORT = 4433
 
 
-# --- Server HTTPS classico su TCP (HTTP/1.1) ---
-# Serve per esporre l'header Alt-Svc e rispondere alle verifiche su /proto via TCP.
+# --- Classic HTTPS over TCP (HTTP/1.1) ---
 
 class TCPHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self.send_response(200)
+            # Tell clients that HTTP/3 is available on the same port over UDP
             self.send_header("Alt-Svc", f'h3=":{PORT}"')
             self.end_headers()
             self.wfile.write(b"OK")
@@ -31,7 +34,7 @@ class TCPHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Alt-Svc", f'h3=":{PORT}"')
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
-            # Restituisce la versione effettivamente negoziata (es. "HTTP/1.1")
+            # Echo back the negotiated HTTP version (e.g. "HTTP/1.1")
             self.wfile.write(self.request_version.encode("utf-8"))
 
         else:
@@ -47,15 +50,14 @@ def run_tcp_server():
     context.set_alpn_protocols(["http/1.1"])
 
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-    print(f"[*] Server HTTPS (TCP) avviato su {HOST}:{PORT}")
+    print(f"[*] HTTPS (TCP) server listening on {HOST}:{PORT}")
     httpd.serve_forever()
 
 
-# --- Server HTTP/3 su UDP (QUIC) ---
+# --- HTTP/3 over UDP (QUIC) ---
 
 class Http3RequestHandler:
-    """Gestisce lo stato di una singola richiesta HTTP/3 associata a uno stream QUIC."""
-
+    # Holds method, path, and buffered body for a single QUIC stream
     def __init__(self, stream_id: int, transmit: Callable[[], None]):
         self.stream_id = stream_id
         self.transmit = transmit
@@ -64,6 +66,7 @@ class Http3RequestHandler:
         self.body = bytearray()
 
     def handle_headers(self, event: HeadersReceived) -> None:
+        # HTTP/3 uses pseudo-headers (:method, :path) instead of a request line
         for name, value in event.headers:
             if name == b":method":
                 self.method = value.decode()
@@ -71,6 +74,7 @@ class Http3RequestHandler:
                 self.path = value.decode()
 
     def handle_data(self, event: DataReceived) -> None:
+        # Large payloads (e.g. 256 KB on POST /hash) arrive across multiple frames
         self.body.extend(event.data)
 
     def send_response(self, h3_conn: H3Connection) -> None:
@@ -93,11 +97,13 @@ class Http3RequestHandler:
             digest = hashlib.sha256(self.body).hexdigest()
             body = digest.encode("utf-8")
 
+        # :status must come first in HTTP/3 response headers
         headers.insert(0, (b":status", status))
         headers.append((b"content-length", str(len(body)).encode()))
 
         h3_conn.send_headers(stream_id=self.stream_id, headers=headers)
         h3_conn.send_data(stream_id=self.stream_id, data=body, end_stream=True)
+        # Flush the queued QUIC packets out to the UDP socket
         self.transmit()
 
 
@@ -105,13 +111,15 @@ class Http3ServerProtocol(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._http: Optional[H3Connection] = None
-        # Mappa stream_id -> richiesta per gestire più stream concorrenti sulla stessa connessione
+        # Track active requests by stream_id so parallel streams on the same
+        # QUIC connection don't overwrite or mix up each other's bodies
         self._requests: Dict[int, Http3RequestHandler] = {}
 
     def quic_event_received(self, event: QuicEvent) -> None:
         if self._http is None:
             self._http = H3Connection(self._quic)
 
+        # Feed raw QUIC events into the H3 state machine and dispatch any decoded H3 events
         for h3_event in self._http.handle_event(event):
             self._handle_h3_event(h3_event)
 
@@ -121,7 +129,7 @@ class Http3ServerProtocol(QuicConnectionProtocol):
             req.handle_headers(event)
             self._requests[event.stream_id] = req
 
-            # Se la richiesta non ha body (es. GET), rispondo subito
+            # Requests with no body (like GET) end on the headers frame, so reply immediately
             if event.stream_ended:
                 req.send_response(self._http)
                 del self._requests[event.stream_id]
@@ -130,22 +138,25 @@ class Http3ServerProtocol(QuicConnectionProtocol):
             req = self._requests.get(event.stream_id)
             if req is not None:
                 req.handle_data(event)
+                # Only compute and send the response once the client closes its side of the stream
                 if event.stream_ended:
                     req.send_response(self._http)
                     del self._requests[event.stream_id]
 
 
 async def main():
-    # Avvio il server TCP in un thread separato mentre asyncio gestisce QUIC
+    # Run the blocking TCP server in a daemon thread while asyncio drives QUIC/UDP
     tcp_thread = threading.Thread(target=run_tcp_server, daemon=True)
     tcp_thread.start()
 
+    # Load the same self-signed cert (with DNS SAN = server.netsec.lab) and negotiate h3 via ALPN
     config = QuicConfiguration(alpn_protocols=H3_ALPN, is_client=False)
     config.load_cert_chain("cert.pem", "key.pem")
 
-    print(f"[*] Server HTTP/3 QUIC (UDP) avviato su {HOST}:{PORT}")
+    print(f"[*] HTTP/3 QUIC (UDP) server listening on {HOST}:{PORT}")
     await serve(HOST, PORT, configuration=config, create_protocol=Http3ServerProtocol)
 
+    # Keep the event loop alive until Ctrl+C
     await asyncio.Future()
 
 
@@ -153,4 +164,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n[*] Server terminato.")
+        print("\n[*] Shutting down.")
