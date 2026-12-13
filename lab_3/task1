@@ -55,7 +55,7 @@ Note:
 4. TRAFFIC DECRYPTION AND FLAG EXTRACTION IN WIRESHARK
 --------------------------------------------------------------------------------
 Decryption key configuration (GUI):
-1. Open the capture file (.pcap / .pcapng) in Wireshark.
+1. Open the capture file (.pcap) in Wireshark.
 2. Go to: Edit -> Preferences -> Protocols -> IEEE 802.11
 3. Check: Enable decryption
 4. Click on: Decryption keys -> Edit... -> "+"
